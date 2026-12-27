@@ -5,9 +5,10 @@ from .sessionmgr import sessionmgr
 from .misc import errorhandler, mutexhandler
 from .datamgr import datamgr
 from ..db.database import db
-from typing import Callable, Tuple, Union
+from typing import Callable, Tuple, Union, Optional
 import typing, math
 from collections import Counter
+from contextlib import contextmanager
 
 class eLoginStatus(Enum):
     NOT_LOGGED = 0
@@ -793,6 +794,8 @@ class pcrclient(apiclient):
                 self.data.jewel.jewel -= tot
         elif draw_type == eGachaDrawType.Ticket:
             self.data.set_inventory(ticket_item or db.gacha_single_ticket, current_cost_num - 1)
+        elif draw_type == eGachaDrawType.TicketMultiPull10:
+            self.data.set_inventory(ticket_item, current_cost_num - 1)
         elif draw_type == eGachaDrawType.Temp_Ticket_10:
             ticket = next((eInventoryType.Item, temp_ticket) for temp_ticket in db.get_gacha_temp_ticket() if self.data.get_inventory((eInventoryType.Item, temp_ticket)))
             self.data.set_inventory(ticket, current_cost_num - 1)
@@ -1064,6 +1067,17 @@ class pcrclient(apiclient):
         req = ShopItemListRequest()
         return await self.request(req)
 
+    async def profile_picture_frame_shop_index(self):
+        req = ProfilePictureFrameShopIndexRequest()
+        return await self.request(req)
+
+    async def profile_picture_frame_shop_buy(self, lineup_type: int, slot_id: int, buy_count: int):
+        req = ProfilePictureFrameShopBuyRequest()
+        req.lineup_type = lineup_type
+        req.slot_id = slot_id
+        req.buy_count = buy_count
+        return await self.request(req)
+
     async def shop_buy(self, shop_id: int, slot_id: int, number: int, total_price: int):
         req = ShopBuyRequest()
         req.system_id = shop_id
@@ -1138,6 +1152,42 @@ class pcrclient(apiclient):
         req.schedule_id = db.get_event_schedule_id(event_id)
         req.mission_id = mission_id
         req.mission_type = mission_type
+        return await self.request(req)
+
+    async def mre_top(self, schedule_id: int):
+        req = MreTopRequest()
+        req.schedule_id = schedule_id
+        return await self.request(req)
+
+    async def mre_battle_skip(self, schedule_id: int, quest_id: int, times: int, ticket: int):
+        req = MreBattleSkipRequest()
+        req.schedule_id = schedule_id
+        req.quest_id = quest_id
+        req.exec_skip_num = times
+        req.current_boss_ticket_num = ticket
+        return await self.request(req)
+
+    async def mre_mission_index(self, schedule_id: int):
+        req = MreMissionIndexRequest()
+        req.schedule_id = schedule_id
+        return await self.request(req)
+
+    async def mre_mission_receive(self, schedule_id: int, mission_id_list: List[int]):
+        req = MreMissionAcceptRequest()
+        req.schedule_id = schedule_id
+        req.mission_id_list = mission_id_list
+        return await self.request(req)
+
+    async def mre_gacha_index(self, schedule_id: int):
+        req = MreGachaIndexRequest()
+        req.schedule_id = schedule_id
+        return await self.request(req)
+
+    async def mre_gacha_exec_multiple(self, schedule_id: int, gacha_times: int, current_cost_num: int):
+        req = MreGachaExecMultipleRequest()
+        req.schedule_id = schedule_id
+        req.gacha_times = gacha_times
+        req.current_cost_num = current_cost_num
         return await self.request(req)
 
     async def get_hatsune_dear_top(self, event_id: int):
@@ -1668,6 +1718,8 @@ class pcrclient(apiclient):
         )
 
     async def quest_skip_aware(self, quest: int, times: int, recover: bool = False, is_total: bool = False) -> Tuple[List[InventoryInfo], int, bool]:
+        if self.quest_skip_remaining is not None and self.quest_skip_remaining <= 0:
+            raise AbortError("已达扫荡次数目标")
         name = db.get_quest_name(quest)
         if db.is_event_quest(quest):
             if not quest in db.quest_to_event:
@@ -1699,7 +1751,6 @@ class pcrclient(apiclient):
                 quest_id = quest,
                 daily_clear_count = 0,
             ))
-            qinfo.__dict__['daily_recovery_count'] = 0
         else:
             if not quest in self.data.quest_dict:
                 raise AbortError(f"任务{name}未通关或不存在")
@@ -1709,21 +1760,28 @@ class pcrclient(apiclient):
                 raise AbortError(f"任务{name}未三星")
 
         info = db.quest_info[quest]
-        if db.is_talent_quest(quest): # fix
-            setattr(info, 'daily_limit', self.data.settings.talent_quest.daily_clear_limit_count)
-        elif db.is_abyss_quest(quest):
-            setattr(info, 'daily_limit', self.data.settings.abyss.daily_clear_limit_count)
+        daily_limit = self.data.get_quest_daily_limit(quest)
+        if daily_limit and is_total:
+            times -= qinfo.daily_clear_count
+        if self.quest_skip_remaining is not None:
+            times = min(times, self.quest_skip_remaining)
 
         stamina_coefficient = self.data.get_quest_stamina_half_campaign_times(quest)
         if not stamina_coefficient: stamina_coefficient = 100
         result: List[InventoryInfo] = []
         clear_count = 0
-        async def skip(times) -> Tuple[bool, List[InventoryInfo]]:
+        async def skip(times: int, reset: bool = False) -> Tuple[bool, List[InventoryInfo]]:
             while self.data.stamina < int(math.floor((info.stamina * (stamina_coefficient / 100)))) * times:
                 if self.stamina_recover_cnt > self.data.recover_stamina_exec_count:
                     await self.recover_stamina()
                 else:
                     return True, []
+            # 确认体力足够扫荡后再消耗宝石重置。
+            if reset:
+                if db.is_talent_quest(quest):
+                    await self.talent_quest_recovery_challenge(db.get_talent_id_from_quest_id(quest))
+                else:
+                    await self.recover_challenge(quest)
             if db.is_shiori_quest(quest):
                 event = db.quest_to_event[quest].event_id
                 resp = await self.shiori_quest_skip(event, quest, times)
@@ -1739,6 +1797,8 @@ class pcrclient(apiclient):
 
             nonlocal clear_count
             clear_count += times
+            if self.quest_skip_remaining is not None:
+                self.set_quest_skip_remaining(self.quest_skip_remaining - times)
             result = []
             if resp.quest_result_list:
                 for result_list in resp.quest_result_list:
@@ -1752,23 +1812,20 @@ class pcrclient(apiclient):
             return False, result
 
         no_stamina = False
-        if info.daily_limit:
-            if is_total:
-                times -= qinfo.daily_clear_count
-            max_times = ((self.data.recover_max_time(quest) if recover else 0) + 1) * info.daily_limit - qinfo.daily_clear_count
+        if daily_limit:
+            max_times = ((self.data.recover_max_time(quest) if recover else 0) + 1) * daily_limit - qinfo.daily_clear_count
             times = min(times, max_times)
             if times <= 0:
                 raise SkipError(f"任务{name}已达最大次数")
-            remain = info.daily_limit * (qinfo.daily_recovery_count + 1) - qinfo.daily_clear_count
+            remain = daily_limit * (getattr(qinfo, 'daily_recovery_count', 0) + 1) - qinfo.daily_clear_count
+            if remain < 0:
+                raise SkipError(f"任务{name}已挑战次数超出当前上限，跳过重置")
             while times > 0:
-                if remain == 0:
-                    if db.is_talent_quest(quest):
-                        await self.talent_quest_recovery_challenge(db.get_talent_id_from_quest_id(quest))
-                    else:
-                        await self.recover_challenge(quest)
-                    remain = info.daily_limit
+                reset = remain == 0
+                if reset:
+                    remain = daily_limit
                 t = min(times, remain)
-                no_stamina, resp = await skip(t)
+                no_stamina, resp = await skip(t, reset)
                 if no_stamina:
                     break
 
@@ -1780,6 +1837,8 @@ class pcrclient(apiclient):
             no_stamina, resp = await skip(times)
             result = result + resp
 
+        if no_stamina and self.quest_skip_remaining is not None:
+            self._keys['quest_skip_no_stamina'] = True
         return result, clear_count, no_stamina
 
     async def refresh(self):
@@ -1914,6 +1973,30 @@ class pcrclient(apiclient):
 
     def _get_key(self, key, default=None):
         return self._keys.get(key, self._base_keys.get(key, default))
+
+    @contextmanager
+    def override_config(self, config: dict):
+        old_keys = self._keys.copy()
+        self._keys.update(config)
+        try:
+            yield
+        finally:
+            for key in config:
+                if key in old_keys:
+                    self._keys[key] = old_keys[key]
+                else:
+                    self._keys.pop(key, None)
+
+    @property
+    def quest_skip_remaining(self) -> Optional[int]:
+        return self._get_key('quest_skip_remaining')
+
+    def set_quest_skip_remaining(self, value: Optional[int]):
+        self._keys['quest_skip_remaining'] = value
+
+    @property
+    def quest_skip_no_stamina(self) -> bool:
+        return self._get_key('quest_skip_no_stamina', False)
     
     @property
     def stamina_recover_cnt(self) -> int:

@@ -1,5 +1,6 @@
 import os
 import secrets
+import math
 from copy import deepcopy
 from datetime import timedelta
 from typing import Callable, Coroutine, Any
@@ -19,7 +20,7 @@ from ..util.draw import instance as drawer
 from ..util.logger import instance as logger
 
 APP_VERSION_MAJOR = 1
-APP_VERSION_MINOR = 8
+APP_VERSION_MINOR = 9
 
 CACHE_HTTP_DIR = os.path.join(CACHE_DIR, 'http_server')
 
@@ -41,8 +42,25 @@ class HttpServer:
         self.quart = quart.Quart(__name__)
         QuartAuth(self.quart, cookie_secure=False)
         RateLimiter(self.quart)
+        self.register_cooldowns = {}
         Compress(self.quart)
-        self.quart.secret_key = secrets.token_urlsafe(16)
+        # 会话签名密钥持久化到 cache 卷：进程每次启动随机生成会让重启/崩溃后所有登录 cookie 失效（用户被莫名登出）
+        secret_path = os.path.join(CACHE_DIR, '.secret_key')
+        secret_key = ''
+        try:
+            with open(secret_path, 'r') as f:
+                secret_key = f.read().strip()
+        except Exception:
+            pass
+        if not secret_key:
+            secret_key = secrets.token_urlsafe(32)
+            try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                with open(secret_path, 'w') as f:
+                    f.write(secret_key)
+            except Exception:
+                pass  # 写不进则退回进程内随机：仅重启掉登录，不影响服务
+        self.quart.secret_key = secret_key
 
         self.app.register_blueprint(self.web)
         self.app.register_blueprint(self.api)
@@ -57,6 +75,14 @@ class HttpServer:
         self.app.after_request(self.log_request_info)
 
         enable_manual_validator()
+
+    def consume_register_rate_limit(self):
+        key = request.access_route[0]
+        now = asyncio.get_running_loop().time()
+        retry_after = self.register_cooldowns.get(key, now) - now
+        if retry_after > 0:
+            raise RateLimitExceeded(math.ceil(retry_after))
+        self.register_cooldowns[key] = now + timedelta(minutes=1).total_seconds()
 
     def log_request_info(self, response):
         logger.info(
@@ -138,7 +164,8 @@ class HttpServer:
 
         @self.api_limit.errorhandler(RateLimitExceeded)
         async def handle_rate_limit_exceeded_error(error):
-            return "您冲得太快了，休息一下吧", 429
+            retry_after = max(1, error.retry_after)
+            return "您冲得太快了，休息一下吧", 429, {"Retry-After": str(retry_after)}
 
         @self.api.errorhandler(Unauthorized)
         async def redirect_to_login(*_: Exception):
@@ -186,6 +213,12 @@ class HttpServer:
             data = (await request.get_json())['accs'].split('\n')
             usermgr.set_clan_battle_forbidden(data)
             return f'设置成功，禁止了{len(data)}个账号', 200
+
+        @self.api.route('/schedule', methods = ["GET"])
+        async def get_schedule():
+            """半月刊结构化日程（字段化，无账号依赖）。网页端通知与本 module 渲染共用数据源。"""
+            from ..db.database import db
+            return db.schedule_entries(), 200
 
         @self.api.route('/role', methods = ["GET"])
         @HttpServer.login_required()
@@ -525,7 +558,6 @@ data: {ret}\n\n'''
             return "欢迎回来，" + qq, 200
 
         @self.api_limit.route('/register', methods = ['POST'])
-        @rate_limit(1, timedelta(minutes=1))
         async def register():
             if not ALLOW_REGISTER:
                 return "当前禁止注册，请联系管理员", 400
@@ -539,7 +571,10 @@ data: {ret}\n\n'''
                 from ...server import is_valid_qq
                 if not await is_valid_qq(qq):
                     return "无效的QQ", 400
-            usermgr.create(str(qq), str(password))
+            qq = str(qq)
+            password = str(password)
+            self.consume_register_rate_limit()
+            usermgr.create(qq, password)
             login_user(AuthUser(qq))
             return "欢迎回来，" + qq, 200
 
@@ -558,7 +593,14 @@ data: {ret}\n\n'''
             if os.path.exists(os.path.join(str(self.web.static_folder), path)):
                 return await send_from_directory(str(self.web.static_folder), path, mimetype=("text/javascript" if path.endswith(".js") else None))
             else:
-                return await send_from_directory(str(self.web.static_folder), 'index.html')
+                # index.html 是前端唯一无内容哈希的入口。Quart 默认 SEND_FILE_MAX_AGE_DEFAULT=12h 会把它缓存住：
+                # 前端更新后用户最长 12 小时还在跑旧 JS，且被版本校验拒绝（「后端期望前端版本为X.Y，请更新」）。
+                # no-cache 强制每次回源校验；send_from_directory 自带 ETag/条件请求，未变化直接 304，无额外开销。
+                # 带哈希的静态资源（上一个分支）不受影响，仍走默认长缓存。
+                response = await send_from_directory(str(self.web.static_folder), 'index.html')
+                response.cache_control.no_cache = True
+                response.cache_control.max_age = 0
+                return response
 
     def run_forever(self, loop):
         self.quart.register_blueprint(self.app)

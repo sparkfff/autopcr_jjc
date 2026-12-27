@@ -1,6 +1,7 @@
 from typing import Callable, List, Dict, Set, Tuple, Union, Optional
 import typing
 import asyncio
+import re
 from ..model.enums import eCampaignCategory, eParamType
 from ..model.common import ExtraEquipInfo, ExtraEquipSubStatus, UnitData, eInventoryType, RoomUserItem, InventoryInfo
 from ..model.custom import ItemType, eDifficulty
@@ -560,6 +561,29 @@ class database():
             )
 
     @lazy_property
+    def mre_schedule_by_id(self) -> Dict[int, MreSchedule]:
+        with self.dbmgr.session() as db:
+            return MreSchedule.query(db).to_dict(lambda x: x.schedule_id, lambda x: x)
+
+    @lazy_property
+    def mre_setting(self) -> Dict[int, MreSetting]:
+        with self.dbmgr.session() as db:
+            return MreSetting.query(db).to_dict(lambda x: x.mre_id, lambda x: x)
+
+    @lazy_property
+    def mre_quest_data(self) -> Dict[int, List[MreQuestDatum]]:
+        with self.dbmgr.session() as db:
+            result = defaultdict(list)
+            for quest in MreQuestDatum.query(db).to_list():
+                result[quest.mre_id].append(quest)
+            return dict(result)
+
+    @lazy_property
+    def mre_story_data(self) -> Dict[int, MreStoryDatum]:
+        with self.dbmgr.session() as db:
+            return MreStoryDatum.query(db).to_dict(lambda x: x.story_id, lambda x: x)
+
+    @lazy_property
     def campaign_beginner_data(self) -> Dict[int, CampaignBeginnerDatum]:
         with self.dbmgr.session() as db:
             return (
@@ -634,6 +658,14 @@ class database():
                 )
 
     @lazy_property
+    def unit_talent(self) -> Dict[int, int]:
+        with self.dbmgr.session() as db:
+            return (
+                UnitTalent.query(db)
+                .to_dict(lambda x: x.unit_id, lambda x: x.talent_id)
+            )
+
+    @lazy_property
     def unit_role_data(self) -> Dict[int, int]:
         with self.dbmgr.session() as db:
             return (
@@ -648,6 +680,141 @@ class database():
                 UnitRoleGachaLevel.query(db)
                 .to_dict(lambda x: x.gacha_level, lambda x: x)
             )
+
+    @lazy_property
+    def unit_role_mastery_id(self) -> Dict[int, Dict[int, UnitRoleMasteryId]]:
+        with self.dbmgr.session() as db:
+            return (
+                UnitRoleMasteryId.query(db)
+                .group_by(lambda x: x.unit_role_id)
+                .to_dict(
+                    lambda x: x.key,
+                    lambda x: x.to_dict(lambda x: x.slot_id, lambda x: x),
+                )
+            )
+
+    @lazy_property
+    def unit_role_mastery_item_data(self) -> Dict[int, Dict[int, UnitRoleMasteryItemDatum]]:
+        with self.dbmgr.session() as db:
+            return (
+                UnitRoleMasteryItemDatum.query(db)
+                .group_by(lambda x: x.mastery_id)
+                .to_dict(
+                    lambda x: x.key,
+                    lambda x: x.to_dict(lambda x: x.slot_level, lambda x: x),
+                )
+            )
+
+    @lazy_property
+    def unit_role_mastery_level(self) -> Dict[int, Dict[Tuple[int, int], UnitRoleMasteryLevel]]:
+        with self.dbmgr.session() as db:
+            return (
+                UnitRoleMasteryLevel.query(db)
+                .group_by(lambda x: x.mastery_id)
+                .to_dict(
+                    lambda x: x.key,
+                    lambda x: x.to_dict(
+                        lambda x: (x.slot_level, x.enhance_level),
+                        lambda x: x,
+                    ),
+                )
+            )
+
+    @lazy_property
+    def unit_role_mastery_slot_data(self) -> Dict[int, Dict[int, UnitRoleMasterySlotDatum]]:
+        with self.dbmgr.session() as db:
+            return (
+                UnitRoleMasterySlotDatum.query(db)
+                .group_by(lambda x: x.mastery_id)
+                .to_dict(
+                    lambda x: x.key,
+                    lambda x: x.to_dict(lambda x: x.slot_level, lambda x: x),
+                )
+            )
+
+    @lazy_property
+    def unit_role_mastery_universal_items(self) -> Dict[int, ItemDatum]:
+        with self.dbmgr.session() as db:
+            items = (
+                ItemDatum.query(db)
+                .where(lambda x: x.item_type == 35)
+                .to_list()
+            )
+        result = {}
+        for item in items:
+            level_match = re.search(r"等级(\d+)$", item.item_name)
+            if level_match:
+                result[int(level_match.group(1))] = item
+        return result
+
+    def build_role_mastery_catalog(self) -> Dict[str, typing.Any]:
+        role_names = {
+            role_id: role.unit_role_name
+            for role_id, role in self.unit_role_type.items()
+            if role_id > 0
+        }
+        nodes = {}
+        for role_id, slot_rows in self.unit_role_mastery_id.items():
+            if role_id not in role_names:
+                continue
+            for slot_id, mastery in slot_rows.items():
+                mastery_id = mastery.mastery_id
+                material_rows = self.unit_role_mastery_item_data.get(mastery_id, {})
+                cost_rows = self.unit_role_mastery_level.get(mastery_id, {})
+                name_rows = self.unit_role_mastery_slot_data.get(mastery_id, {})
+                if not material_rows or not cost_rows:
+                    continue
+
+                first_name_row = name_rows[min(name_rows)] if name_rows else None
+                node_name = first_name_row.name if first_name_row else "未知节点"
+                node_name = node_name.replace(f"【{role_names[role_id]}】", "")
+                node_name = re.sub(r"Lv\d+$", "", node_name)
+                nodes[(role_id, slot_id)] = {
+                    "role_id": role_id,
+                    "role_name": role_names[role_id],
+                    "slot_id": slot_id,
+                    "mastery_id": mastery_id,
+                    "node_name": node_name,
+                    "material_item_ids": {
+                        level: row.item_id_1
+                        for level, row in material_rows.items()
+                    },
+                    "state_costs": {
+                        state: row.num
+                        for state, row in cost_rows.items()
+                    },
+                }
+
+        role_slots = {
+            role_id: tuple(sorted(
+                slot_id
+                for node_role_id, slot_id in nodes
+                if node_role_id == role_id
+            ))
+            for role_id in role_names
+        }
+        return {
+            "role_names": role_names,
+            "role_ids_by_name": {
+                role_name: role_id
+                for role_id, role_name in role_names.items()
+            },
+            "role_slots": role_slots,
+            "nodes": nodes,
+            "universal_item_ids": {
+                level: item.item_id
+                for level, item in self.unit_role_mastery_universal_items.items()
+            },
+            "universal_item_names": {
+                level: item.item_name
+                for level, item in self.unit_role_mastery_universal_items.items()
+            },
+        }
+
+    @lazy_property
+    def unit_role_mastery_catalog(self) -> Dict[str, typing.Any]:
+        return self.build_role_mastery_catalog()
+
 
     @lazy_property
     def unique_equipment_enhance_data(self) -> Dict[int, Dict[int, UniqueEquipmentEnhanceDatum]]:
@@ -1202,6 +1369,14 @@ class database():
                 DailyMissionDatum.query(db)
                 .to_dict(lambda x: x.daily_mission_id, lambda x: x)
             )
+
+    @property
+    def VIP_mission(self) -> Optional[DailyMissionDatum]:
+        return next((
+            mission for mission in self.daily_mission_data.values()
+            if mission.system_id == 101 and mission.condition_num == 20
+            and self.parse_time(mission.start_time) <= apiclient.datetime < self.parse_time(mission.end_time)
+        ), None)
 
     @lazy_property
     def season_pack(self) -> Dict[int, SeasonPack]:
@@ -2398,6 +2573,12 @@ class database():
                 .where(lambda x: now >= self.parse_time(x.start_time) and now <= self.parse_time(x.end_time)) \
                 .to_list()
 
+    def get_active_mre_schedules(self) -> List[MreSchedule]:
+        now = apiclient.datetime
+        return flow(self.mre_schedule_by_id.values()) \
+                .where(lambda x: now >= self.parse_time(x.start_time) and now <= self.parse_time(x.end_time)) \
+                .to_list()
+
     def get_active_event(self) -> List[Union[HatsuneSchedule, SevenSchedule]]:
         return self.get_active_hatsune() + self.get_active_seven()
 
@@ -2511,6 +2692,76 @@ class database():
         id_from = self.campaign_beginner_data[beginner_id].id_from
         id_to = self.campaign_beginner_data[beginner_id].id_to
         return id_from <= quest_id and quest_id <= id_to
+
+    def schedule_entries(self) -> List[dict]:
+        """字段化全部日程（纯静态红标数据，不依赖账号/登录）。半月刊 module 与网站 API 共用此单一来源。
+        每条：{key, category, start_time, end_time, description}
+        - key: 稳定唯一标识（"类别:行主键"，hatsune+seven 同 event_id 时加 #序号），通知侧用它做已读去重
+        - category: 语义类别（公会战/特别地下城/庆典/活动/...），调用方按需过滤
+        - description: 与半月刊渲染文本一致的展示文案；扭蛋 fes 池带 fes| 前缀（渲染侧需剥离，见 half_schedule.do_task）
+        """
+        from ..module.modules.nologin import (
+            ClanBattlePeriod, SecretDungeonSchedule, GachaDatum, CampaignSchedule,
+            CampaignFreegacha, HatsuneSchedule, TowerSchedule, TdfSchedule,
+            ColosseumScheduleData, DomeScheduleData, AbyssSchedule, CaravanSchedule,
+            CharaFortuneSchedule, LoginBonusDatum, SeasonpassFoundation,
+        )
+
+        # (来源表, 工厂)；与半月刊原 schedule_sources 清单一致（顺序即渲染组内顺序）
+        sources = [
+            (self.clan_battle_period, lambda x: ClanBattlePeriod(x.start_time, x.end_time, "公会战")),
+            (self.clan_battle_period, lambda x: ClanBattlePeriod(x.result_start, x.result_end, "公会战排名公示")),
+            (self.secret_dungeon_schedule, lambda x: SecretDungeonSchedule(x.start_time, x.end_time, "特别地下城")),
+            (self.seasonpass_foundation, lambda x: SeasonpassFoundation(x.name, x.start_time, x.end_time, "季卡")),
+            (self.gacha_data, lambda x: GachaDatum(x.gacha_id, x.exchange_id, x.start_time, x.end_time, "扭蛋")),
+            (self.campaign_schedule, lambda x: CampaignSchedule(x.id, x.campaign_category, x.value, x.start_time, x.end_time, "庆典")),
+            (self.campaign_free_gacha, lambda x: CampaignFreegacha(x.campaign_id, x.start_time, x.end_time, "免费十连")),
+            (self.hatsune_schedule, lambda x: HatsuneSchedule(x.event_id, x.start_time, x.end_time, "活动")),
+            (self.seven_schedule, lambda x: HatsuneSchedule(x.event_id, x.start_time, x.end_time, "活动")),
+            (self.tower_schedule, lambda x: TowerSchedule(x.start_time, x.end_time, "露娜塔")),
+            (self.tdf_schedule, lambda x: TdfSchedule(x.start_time, x.end_time, "次元断层")),
+            (self.chara_fortune_schedule, lambda x: CharaFortuneSchedule(x.name, x.start_time, x.end_time, "赛马")),
+            (self.login_bonus_data, lambda x: LoginBonusDatum(x.name, x.start_time, x.end_time, "登录奖励")),
+            (self.colosseum_schedule_data, lambda x: ColosseumScheduleData(x.start_time, x.end_time, "斗技场")),
+            (self.caravan_schedule, lambda x: CaravanSchedule(x.season_id, x.start_time, x.end_time, "驾车游")),
+            (self.dome_schedule_data, lambda x: DomeScheduleData(x.start_time, x.end_time, "新斗技场")),
+            (self.abyss_schedule, lambda x: AbyssSchedule(x.talent_id, x.start_time, x.end_time, "深渊讨伐战")),
+        ]
+
+        entries: List[dict] = []
+        counters: Counter = Counter()
+        order = 0
+        for table, factory in sources:
+            # key 生成必须在 enabled 过滤之前：行从 enabled 转 disabled 时，后续行 #n 不得漂移
+            for row_key, row in table.items():
+                schedule = factory(row)
+                # key = 语义类别 + 行主键（dict 键即行主键，不取 name 等文本列——防改名/含分隔符导致 key 漂移）
+                base_key = ':'.join([schedule.description, str(row_key)])
+                counters[base_key] += 1
+                stable_key = base_key if counters[base_key] == 1 else base_key + '#' + str(counters[base_key])
+                if not schedule.enabled:
+                    continue
+                desc = schedule.get_description()
+                # 扭蛋条目：官方池名 gacha_name 含 フェス/FES 判定为 fes 池，织入标记供通知侧折叠（只留第一人 + fes扭蛋）；
+                # 渲染侧（half_schedule.do_task）负责剥离前缀，保证半月刊输出 parity
+                if schedule.description == "扭蛋":
+                    gacha_name = row.gacha_name or ''
+                    if ('フェス' in gacha_name) or ('FES' in gacha_name.upper()):  # 宽松子串匹配是有意的
+                        desc = 'fes|' + desc
+                entries.append({
+                    'key': stable_key,
+                    'category': schedule.description,
+                    'start_time': self.format_date(self.parse_time(schedule.start_time)),
+                    'end_time': self.format_date(self.parse_time(schedule.end_time)),
+                    'description': desc,
+                    '_order': order,
+                })
+                order += 1
+        # 排序与半月刊旧实现一致：(start, end, 源清单顺序)——不得用 key 码点序，否则组内顺序漂移破坏 parity
+        entries.sort(key=lambda e: (e['start_time'], e['end_time'], e['_order']))
+        for e in entries:
+            e.pop('_order')
+        return entries
 
     def is_clan_battle_time(self, now: Union[None, datetime.datetime] = None) -> bool:
         schedule = [(db.parse_time(schedule.start_time), db.parse_time(schedule.end_time)) 

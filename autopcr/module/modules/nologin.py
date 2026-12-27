@@ -107,6 +107,8 @@ class CampaignSchedule(ISchedule):
         return super().enabled and db.campaign_schedule[self.id].lv_to == -1
 
     def get_description(self) -> str:
+        if self.campaign_category == eCampaignCategory.FREE_RECOVERY_TALENT_QUEST:
+            return "深域本 免费重置"
         cat = eCampaignCategory(self.campaign_category).name.split('_')
         for i in range(1, len(cat)):
             high_part = '_'.join(cat[:i])
@@ -114,6 +116,8 @@ class CampaignSchedule(ISchedule):
             try:
                 high = CampaignSchedule.eCampaignCategoryHigh[high_part].value
                 low = CampaignSchedule.eCampaignCategoryLow[low_part].value
+                if high_part == 'CHALLENGE_NUM':
+                    return f"{low} {high}+{int(self.value)}"
                 return f"{low} {high}*{self.value / 1000.0}"
             except KeyError:
                 continue
@@ -216,12 +220,13 @@ class half_schedule(Module):
         ]
 
     async def do_task(self, _: pcrclient):
+        # 结构化数据单一来源：db.schedule_entries()（字段化供 API/通知复用），这里只做渲染
         schedules = defaultdict(list)
-        for table, factory in self.schedule_sources():
-            for row in table.values():
-                schedule = factory(row)
-                if schedule.enabled:
-                    schedules[(db.format_date(db.parse_time(schedule.start_time)), db.format_date(db.parse_time(schedule.end_time)))].append(schedule.get_description())
+        for entry in db.schedule_entries():
+            msg = entry['description']
+            if msg.startswith('fes|'):
+                msg = msg[4:]  # 剥离 fes 标记（通知侧契约），半月刊渲染保持 parity
+            schedules[(entry['start_time'], entry['end_time'])].append(msg)
         times = sorted(schedules.keys())
         mirai = False
         for time in times:

@@ -1,4 +1,5 @@
 from collections import Counter
+from pydantic import PrivateAttr
 from .base import Component, RequestHandler
 from .apiclient import apiclient
 from ..model.modelbase import *
@@ -12,11 +13,15 @@ from ..db.dbmgr import instance as dbmgr
 from ..db.database import db
 from ..db.models import ItemDatum, TrainingQuestDatum
 from ..util.linq import flow
+from ..util.logger import instance as logger
 from asyncio import Lock
 
 _data_lck = Lock()
 
 class datamgr(BaseModel, Component[apiclient]):
+    if not PYDANTIC_V2:
+        _container: apiclient = PrivateAttr()
+
     ready: bool = False
     settings: IniSetting = None
     stamina_full_recovery_time: int = 0
@@ -48,6 +53,7 @@ class datamgr(BaseModel, Component[apiclient]):
     read_story_ids: List[int] = None
     unlock_story_ids: List[int] = None
     seven_story_list: Dict[int, Dict[int, SevenStoryInfo]] = {}
+    mre_story_list: Dict[int, Dict[int, SevenStoryInfo]] = {}
     event_statuses: List[EventStatus] = None
     tower_status: TowerStatus = None
     deck_list: Dict[ePartyType, LoadDeckData] = {}
@@ -61,7 +67,7 @@ class datamgr(BaseModel, Component[apiclient]):
     cleared_byway_quest_id_set: Set[int] = set({})
     return_fes_info_list: List[ReturnFesInfo] = None
     data_time: int = 0
-    version: int = 7
+    version: int = 8
     caravan_dishes: typing.Counter[int] = Counter()
     user_clan_battle_ex_equip_restriction: Dict[int, RestrictionExtraEquip] = {}
     talent_quest_area_info: Dict[int, TalentQuestAreaInfo] = {}
@@ -74,6 +80,11 @@ class datamgr(BaseModel, Component[apiclient]):
     alces_receive_tutorial_item_flag: int = 0
     unit_role_gacha_exec_count: int = 0
 
+    def __setstate__(self, state):
+        if PYDANTIC_V2 and not isinstance(state.get("__pydantic_fields_set__"), set):
+            raise ValueError("Incompatible Pydantic client cache")
+        super().__setstate__(state)
+
     @staticmethod
     async def try_update_database(ver: int):
         async with _data_lck:
@@ -85,6 +96,8 @@ class datamgr(BaseModel, Component[apiclient]):
 
     def update_stamina_recover(self):
         max_stamina = db.team_info[self.team_level].max_stamina
+        if self.stamina >= max_stamina:
+            return
         now = apiclient.time
         remain = max(0, self.stamina_full_recovery_time - now + self.settings.quest.recovery_time - 1) // self.settings.quest.recovery_time
         self.stamina = max_stamina - remain
@@ -153,6 +166,28 @@ class datamgr(BaseModel, Component[apiclient]):
 
     def get_dungeon_mana_campaign_times(self) -> int:
         return self.get_campaign_times(db.is_dungeon_mana_campaign) // 1000
+
+    def get_quest_daily_limit(self, quest: int) -> int:
+        """每轮挑战上限，首次挑战和重置后均计入次数庆典。"""
+        if db.is_abyss_quest(quest):
+            return self.settings.abyss.daily_clear_limit_count
+        if db.is_talent_quest(quest):
+            base = self.settings.talent_quest.daily_clear_limit_count
+            category = eCampaignCategory.CHALLENGE_NUM_TALENT_QUEST
+        else:
+            base = db.quest_info[quest].daily_limit
+            if db.is_hard_quest(quest):
+                category = eCampaignCategory.CHALLENGE_NUM_HARD
+            elif db.is_very_hard_quest(quest):
+                category = eCampaignCategory.CHALLENGE_NUM_VERY_HARD
+            else:
+                return base
+
+        # 次数庆典的 value 是追加次数，直接使用原值。
+        return base + self.get_campaign_times(
+            lambda cid: db.campaign_schedule[cid].campaign_category == category
+            and db.is_quest_effective_scope_in_campaign(quest, cid)
+        )
 
     def get_quest_stamina_half_campaign_times(self, quest: int) -> int:
         func = lambda campaign_id: \
@@ -533,9 +568,27 @@ class datamgr(BaseModel, Component[apiclient]):
     def update_inventory(self, item: InventoryInfo):
         token = (item.type, item.id)
         if token == db.mana:
-            self.gold.gold_id_free = item.stock
+            if item.stock is not None:
+                self.gold.gold_id_free = item.stock
+            else:
+                gained = item.received if item.received is not None else item.count
+                if gained is None:
+                    logger.warning('Unhandled mana inventory update: %s', item)
+                elif self.gold and self.gold.gold_id_free is not None:
+                    self.gold.gold_id_free += gained
+                else:
+                    logger.warning('Skipped mana inventory increment because current stock is None: %s', item)
         elif token == db.jewel:
-            self.jewel.free_jewel = item.stock
+            if item.stock is not None:
+                self.jewel.free_jewel = item.stock
+            else:
+                gained = item.received if item.received is not None else item.count
+                if gained is None:
+                    logger.warning('Unhandled jewel inventory update: %s', item)
+                elif self.jewel and self.jewel.free_jewel is not None:
+                    self.jewel.free_jewel += gained
+                else:
+                    logger.warning('Skipped jewel inventory increment because current stock is None: %s', item)
         elif item.type == eInventoryType.Unit:
             self.unit[item.id] = item.unit_data
             if item.id not in self.unit_love_data:
@@ -544,17 +597,34 @@ class datamgr(BaseModel, Component[apiclient]):
                 self.unit_love_data[unit_id].chara_id = unit_id
                 self.unit_love_data[unit_id].chara_love = 0
                 self.unit_love_data[unit_id].love_level = 0
-        elif item.type == eInventoryType.ExtraEquip and item.ex_equip:
-            self.ex_equips[item.ex_equip.serial_id] = item.ex_equip
+        elif item.type == eInventoryType.ExtraEquip:
+            if item.ex_equip is not None:
+                self.ex_equips[item.ex_equip.serial_id] = item.ex_equip
+            elif item.stock is None and (item.received is not None or item.count is not None):
+                pass  # EX装备满仓进礼物箱或自动分解时不返回ex_equip实例
+            else:
+                logger.warning('Unhandled ExtraEquip inventory update: %s', item)
         elif item.type == eInventoryType.CaravanDish:
             if item.stock is not None:
                 self.caravan_dishes[item.id] = item.stock
             elif item.received is not None:
                 self.caravan_dishes[item.id] += item.received
-            else:
+            elif item.count is not None:
                 self.caravan_dishes[item.id] += item.count
+            else:
+                logger.warning('Unhandled CaravanDish inventory update: %s', item)
         else:
-            self.inventory[token] = item.stock
+            if item.stock is not None:
+                self.inventory[token] = item.stock
+            else:
+                gained = item.received if item.received is not None else item.count
+                current = self.get_inventory(token)
+                if gained is None:
+                    logger.warning('Unhandled inventory update: %s', item)
+                elif current is not None:
+                    self.set_inventory(token, current + gained)
+                else:
+                    logger.warning('Skipped inventory increment because current stock is None: %s', item)
 
     def recover_max_time(self, quest: int) -> int:
         if db.is_normal_quest(quest):
@@ -672,6 +742,258 @@ class datamgr(BaseModel, Component[apiclient]):
         for talent_info in self.princess_knight_info.talent_level_info_list:
             msg.append(f"{db.talents[talent_info.talent_id].talent_name}{self.get_talent_level_single(talent_info)}")
         return "/".join(msg)
+
+    def build_current_role_mastery_states(
+        self,
+        catalog: typing.Optional[Dict[str, typing.Any]] = None,
+    ) -> Dict[Tuple[int, int], Tuple[int, int]]:
+        catalog = catalog or db.unit_role_mastery_catalog
+        states = {
+            node_key: (0, -1)
+            for node_key in catalog["nodes"]
+        }
+        for role_info in self.unit_role_list or []:
+            role_id = role_info.unit_role_id or 0
+            slot_states = (
+                (1, role_info.slot_level_1, role_info.enhance_level_1),
+                (2, role_info.slot_level_2, role_info.enhance_level_2),
+                (3, role_info.slot_level_3, role_info.enhance_level_3),
+                (4, role_info.slot_level_4, role_info.enhance_level_4),
+            )
+            for slot_id, slot_level, enhance_level in slot_states:
+                node_key = (role_id, slot_id)
+                if node_key not in states:
+                    continue
+                slot_level = slot_level or 0
+                enhance_level = -1 if enhance_level is None else enhance_level
+                states[node_key] = (
+                    (0, -1)
+                    if slot_level <= 0 or enhance_level < 0
+                    else (slot_level, enhance_level)
+                )
+        return states
+
+    def get_role_mastery_demand(
+        self,
+        node: Dict[str, typing.Any],
+        current_state: Tuple[int, int],
+        target_state: Tuple[int, int],
+    ) -> typing.Counter[ItemType]:
+        demand: typing.Counter[ItemType] = Counter()
+        if current_state >= target_state:
+            return demand
+
+        for state, cost in node["state_costs"].items():
+            if current_state < state <= target_state:
+                material_tier = (
+                    state[0] - 1
+                    if state[0] > 1 and state[1] == 0
+                    else state[0]
+                )
+                token = (
+                    eInventoryType.Item,
+                    node["material_item_ids"][material_tier],
+                )
+                demand[token] += cost
+        return demand
+
+    @staticmethod
+    def _consume_role_mastery_exact(
+        stock: typing.Counter[ItemType],
+        material_item_ids: Dict[int, int],
+        tier: int,
+        amount: int,
+        convert_rates: typing.Sequence[int],
+    ) -> bool:
+        if amount <= 0:
+            return True
+
+        snapshot = stock.copy()
+        token = (eInventoryType.Item, material_item_ids[tier])
+        direct = min(stock[token], amount)
+        stock[token] -= direct
+        remaining = amount - direct
+        if remaining == 0:
+            return True
+        if tier <= 1:
+            stock.clear()
+            stock.update(snapshot)
+            return False
+
+        lower_amount = remaining * convert_rates[tier - 2]
+        if datamgr._consume_role_mastery_exact(
+            stock,
+            material_item_ids,
+            tier - 1,
+            lower_amount,
+            convert_rates,
+        ):
+            return True
+
+        stock.clear()
+        stock.update(snapshot)
+        return False
+
+    @staticmethod
+    def _consume_role_mastery_up_to(
+        stock: typing.Counter[ItemType],
+        material_item_ids: Dict[int, int],
+        tier: int,
+        amount: int,
+        convert_rates: typing.Sequence[int],
+    ) -> int:
+        token = (eInventoryType.Item, material_item_ids[tier])
+        direct = min(stock[token], amount)
+        stock[token] -= direct
+        remaining = amount - direct
+        if tier <= 1:
+            return remaining
+
+        while remaining > 0:
+            if not datamgr._consume_role_mastery_exact(
+                stock,
+                material_item_ids,
+                tier - 1,
+                convert_rates[tier - 2],
+                convert_rates,
+            ):
+                break
+            remaining -= 1
+        return remaining
+
+    def get_role_mastery_demand_gap(
+        self,
+        demand: typing.Counter[ItemType],
+        inventory: typing.Counter[ItemType],
+        material_item_ids: Dict[int, int],
+        convert_rates: typing.Sequence[int],
+    ) -> Tuple[
+        typing.Counter[ItemType],
+        typing.Counter[ItemType],
+    ]:
+        remaining_inventory = inventory.copy()
+        item_tiers = {
+            (eInventoryType.Item, item_id): tier
+            for tier, item_id in material_item_ids.items()
+        }
+        gap: typing.Counter[ItemType] = Counter()
+        for token, amount in sorted(
+            demand.items(),
+            key=lambda item: item_tiers[item[0]],
+        ):
+            tier = item_tiers[token]
+            unmet = self._consume_role_mastery_up_to(
+                remaining_inventory,
+                material_item_ids,
+                tier,
+                amount,
+                convert_rates,
+            )
+            if unmet:
+                gap[token] += unmet
+        return remaining_inventory, gap
+
+    def calculate_role_mastery_requirements(
+        self,
+        targets: typing.Sequence[Dict[str, typing.Any]],
+        catalog: typing.Optional[Dict[str, typing.Any]] = None,
+    ) -> List[Dict[str, typing.Any]]:
+        catalog = catalog or db.unit_role_mastery_catalog
+        material_tiers = {
+            tier
+            for node in catalog["nodes"].values()
+            for tier in node["material_item_ids"]
+        }
+        max_tier = max(
+            material_tiers | set(catalog["universal_item_ids"]),
+            default=0,
+        )
+        if not self.settings or not self.settings.unit_role:
+            raise ValueError("账号数据缺少职能强化设置")
+        convert_rates = tuple(
+            int(rate)
+            for rate in (self.settings.unit_role.mastery_convert_rate_list or [])
+        )
+        if len(convert_rates) < max(0, max_tier - 1):
+            raise ValueError(f"精通材料合成比例不足，需要至少{max_tier - 1}项")
+        if any(rate <= 0 for rate in convert_rates[:max_tier - 1]):
+            raise ValueError("精通材料合成比例必须为正整数")
+
+        simulated_states = self.build_current_role_mastery_states(catalog)
+        role_mastery_item_ids = {
+            item_id
+            for node in catalog["nodes"].values()
+            for item_id in node["material_item_ids"].values()
+        } | set(catalog["universal_item_ids"].values())
+        simulated_inventory: typing.Counter[ItemType] = Counter({
+            (eInventoryType.Item, item_id): max(
+                0,
+                self.get_inventory((eInventoryType.Item, item_id)),
+            )
+            for item_id in role_mastery_item_ids
+        })
+        universal_item_ids = catalog["universal_item_ids"]
+        universal_item_tiers = {
+            (eInventoryType.Item, item_id): tier
+            for tier, item_id in universal_item_ids.items()
+        }
+        cumulative_missing: typing.Counter[int] = Counter()
+        results: List[Dict[str, typing.Any]] = []
+
+        for target in targets:
+            missing_before = cumulative_missing.copy()
+            target_state = target["state"]
+            for slot_id in target["slot_ids"]:
+                node_key = (target["role_id"], slot_id)
+                node = catalog["nodes"][node_key]
+                current_state = simulated_states[node_key]
+                demand = self.get_role_mastery_demand(
+                    node,
+                    current_state,
+                    target_state,
+                )
+                simulated_inventory, dedicated_gap = (
+                    self.get_role_mastery_demand_gap(
+                        demand,
+                        simulated_inventory,
+                        node["material_item_ids"],
+                        convert_rates,
+                    )
+                )
+                node_item_tiers = {
+                    (eInventoryType.Item, item_id): tier
+                    for tier, item_id in node["material_item_ids"].items()
+                }
+                universal_demand: typing.Counter[ItemType] = Counter({
+                    (
+                        eInventoryType.Item,
+                        universal_item_ids[node_item_tiers[token]],
+                    ): amount
+                    for token, amount in dedicated_gap.items()
+                })
+                simulated_inventory, universal_gap = (
+                    self.get_role_mastery_demand_gap(
+                        universal_demand,
+                        simulated_inventory,
+                        universal_item_ids,
+                        convert_rates,
+                    )
+                )
+                cumulative_missing += Counter({
+                    universal_item_tiers[token]: amount
+                    for token, amount in universal_gap.items()
+                })
+                if current_state < target_state:
+                    simulated_states[node_key] = target_state
+
+            newly_missing = cumulative_missing - missing_before
+            results.append({
+                "target": target,
+                "satisfied": not cumulative_missing,
+                "newly_missing": dict(sorted(newly_missing.items())),
+                "cumulative_missing": dict(sorted(cumulative_missing.items())),
+            })
+        return results
 
     def get_role_level_single(self, role_info : UnitRoleInfo) -> str:
         slots = []

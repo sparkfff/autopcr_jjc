@@ -1,6 +1,7 @@
 from dataclasses import field
 from typing import Any
 from .abyss import *
+from .arena import *
 from .autosweep import *
 from .box import *
 from .nologin import *
@@ -23,6 +24,7 @@ from .travel import *
 from .unit import *
 from .talent import *
 from .mirage import *
+from .VIP import *
 
 @dataclass
 class ModuleList:
@@ -75,6 +77,7 @@ daily_modules = ModuleList(
         tower_cloister_sweep,
         labyrinth_sweep,
         jjc_reward,
+        role_mission_get,
         abyss_quest_sweep,
         abyss_boss_sweep,
         talent_sweep,
@@ -102,9 +105,6 @@ daily_modules = ModuleList(
         hatsune_gacha_exchange,
         hatsune_mission_accept2,
 
-        jjc_daily,
-        pjjc_daily,
-
         mission_receive_last,
         seasonpass_accept,
         seasonpass_reward,
@@ -118,6 +118,7 @@ daily_modules = ModuleList(
         clanbattle_shop,
         master_shop_talent,
         master_shop,
+        travel_shop,
 
         clan_equip_request,
         love_up,
@@ -140,6 +141,7 @@ planning_modules = ModuleList(
     '规划',
     'planning',
     [
+        role_mastery_calculation,
         get_library_import_data,
         get_need_equip,
         get_normal_quest_recommand,
@@ -199,6 +201,27 @@ danger_modules = ModuleList(
     hidden_in_clan=True,
 )
 
+arena_daily_modules = [
+    jjc_daily,
+    pjjc_daily,
+]
+
+arena_modules = ModuleList(
+    '竞技场',
+    'arena',
+    [
+        jjc_daily,
+        pjjc_daily,
+        jjc_back,
+        pjjc_back,
+        jjc_info,
+        pjjc_info,
+        pjjc_def_shuffle_team,
+        pjjc_atk_shuffle_team,
+    ],
+    hidden_in_clan=True,
+)
+
 tool_modules = ModuleList(
     '工具',
     'tool',
@@ -226,11 +249,5 @@ tool_modules = ModuleList(
         remove_cb_ex_equip,
         remove_cb_support,
         redeem_unit_swap,
-        jjc_back,
-        pjjc_back,
-        jjc_info,
-        pjjc_info,
-        pjjc_def_shuffle_team,
-        pjjc_atk_shuffle_team,
     ]
 )

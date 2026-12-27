@@ -1,8 +1,3 @@
-from pydantic.class_validators import make_generic_validator
-from pydantic.fields import ModelField
-from pydantic.validators import int_validator
-
-from ..model.custom import TalentQuestData
 from . import responses, sdkrequests
 from .common import *
 from .requests import *
@@ -37,9 +32,6 @@ class SourceIniGetMaintenanceStatusResponse(sdkrequests.SourceIniGetMaintenanceS
 @handles
 class CaravanTopResponse(responses.CaravanTopResponse):
     async def update(self, mgr: datamgr, request):
-        if self.caravan_item_list:
-            for item in self.caravan_item_list:
-                mgr.update_inventory(item)
         if self.init_reward_list:
             for item in self.init_reward_list:
                 mgr.update_inventory(item)
@@ -51,6 +43,9 @@ class CaravanTopResponse(responses.CaravanTopResponse):
                 mgr.update_inventory(item)
         if self.reset_reward:
             for item in self.reset_reward:
+                mgr.update_inventory(item)
+        if self.caravan_item_list:
+            for item in self.caravan_item_list:
                 mgr.update_inventory(item)
 
 @handles
@@ -284,6 +279,25 @@ class StoryViewingResponse(responses.StoryViewingResponse):
                     )
 
 
+        mre_story = db.mre_story_data.get(request.story_id)
+        if mre_story:
+            mgr.mre_story_list = mgr.mre_story_list or {}
+            mgr.mre_story_list.setdefault(mre_story.mre_id, {})
+            mgr.mre_story_list[mre_story.mre_id][request.story_id] = SevenStoryInfo(
+                story_id=request.story_id,
+                status=eEventSubStoryStatus.READED,
+            )
+            for story_id in self.unlock_story_ids or []:
+                unlocked_story = db.mre_story_data.get(story_id)
+                if unlocked_story and unlocked_story.mre_id == mre_story.mre_id:
+                    mgr.mre_story_list[mre_story.mre_id].setdefault(
+                        story_id,
+                        SevenStoryInfo(
+                            story_id=story_id,
+                            status=eEventSubStoryStatus.UNREAD,
+                        )
+                    )
+
 @handles
 class ShopResetResponse(responses.ShopResetResponse):
     async def update(self, mgr: datamgr, request):
@@ -310,11 +324,11 @@ class ShopBuyResponse(responses.ShopBuyResponse):
     async def update(self, mgr: datamgr, request):
         if self.user_gold:
             mgr.gold = self.user_gold
-        if self.item_data:
-            for item in self.item_data:
-                mgr.update_inventory(item)
         if self.purchase_list:
             for item in self.purchase_list:
+                mgr.update_inventory(item)
+        if self.item_data:
+            for item in self.item_data:
                 mgr.update_inventory(item)
         if self.user_jewel:
             mgr.jewel = self.user_jewel
@@ -337,6 +351,16 @@ class ShopBuyBulkResponse(responses.ShopBuyBulkResponse):
     async def update(self, mgr: datamgr, request):
         if self.user_gold:
             mgr.gold = self.user_gold
+        if self.purchase_list:
+            for item in self.purchase_list:
+                mgr.update_inventory(item)
+        if self.item_data:
+            for item in self.item_data:
+                mgr.update_inventory(item)
+
+@handles
+class ProfilePictureFrameShopBuyResponse(responses.ProfilePictureFrameShopBuyResponse):
+    async def update(self, mgr: datamgr, request):
         if self.purchase_list:
             for item in self.purchase_list:
                 mgr.update_inventory(item)
@@ -519,10 +543,19 @@ class LoadIndexResponse(responses.LoadIndexResponse):
             story.event_id: {info.story_id: info for info in (story.story_info or [])}
             for story in (self.seven_story_list or [])
         }
+        mgr.mre_story_list = {
+            story.mre_id: {info.story_id: info for info in (story.story_info or [])}
+            for story in (self.mre_story_list or [])
+        }
         mgr.read_story_ids = list(dict.fromkeys(
             (self.read_story_ids or []) + [
                 info.story_id
                 for story in mgr.seven_story_list.values()
+                for info in story.values()
+                if info.status == eEventSubStoryStatus.READED
+            ] + [
+                info.story_id
+                for story in mgr.mre_story_list.values()
                 for info in story.values()
                 if info.status == eEventSubStoryStatus.READED
             ]
@@ -635,6 +668,29 @@ class SevenTopResponse(responses.SevenTopResponse):
             for item in self.login_bonus.rewards or []:
                 mgr.update_inventory(item)
 
+
+
+
+@handles
+class MreTopResponse(responses.MreTopResponse):
+    async def update(self, mgr: datamgr, request: MreTopRequest):
+        schedule = db.mre_schedule_by_id[request.schedule_id]
+        mgr.mre_story_list = mgr.mre_story_list or {}
+        story_list = mgr.mre_story_list.setdefault(schedule.mre_id, {})
+        for story_id in self.unlock_story_id_list or []:
+            story = db.mre_story_data.get(story_id)
+            if story and story.mre_id == schedule.mre_id:
+                if story_id not in story_list or story_list[story_id].status != eEventSubStoryStatus.READED:
+                    story_list[story_id] = SevenStoryInfo(
+                        story_id=story_id,
+                        status=eEventSubStoryStatus.UNREAD,
+                    )
+        if self.login_bonus:
+            for item in self.login_bonus.rewards or []:
+                mgr.update_inventory(item)
+        for item in self.raid_hp_reward_list or []:
+            mgr.update_inventory(item)
+
 @handles
 class SevenStoryTopResponse(responses.SevenStoryTopResponse):
     async def update(self, mgr: datamgr, request):
@@ -672,19 +728,36 @@ class SevenMissionAcceptResponse(responses.SevenMissionAcceptResponse):
                 mgr.update_inventory(item)
 
 @handles
+class MreBattleSkipResponse(responses.MreBattleSkipResponse):
+    async def update(self, mgr: datamgr, request):
+        for reward_list in (self.clear_reward_list, self.challenge_reward_list, self.item_list):
+            for item in reward_list or []:
+                mgr.update_inventory(item)
+        if self.user_gold:
+            mgr.gold = self.user_gold
+        if self.user_jewel:
+            mgr.jewel = self.user_jewel
+
+@handles
+class MreMissionAcceptResponse(responses.MreMissionAcceptResponse):
+    async def update(self, mgr: datamgr, request):
+        for item in self.reward_list or []:
+            mgr.update_inventory(item)
+
+@handles
 class HatsuneBossBattleSkipResponse(responses.HatsuneBossBattleSkipResponse):
     async def update(self, mgr: datamgr, request):
         if self.crush_reward_list:
             for result in self.crush_reward_list:
                 for item in result.reward_list:
                     mgr.update_inventory(item)
-        if self.item_list:
-            for item in self.item_list:
-                mgr.update_inventory(item)
         if self.quest_result_list:
             for result in self.quest_result_list:
                 for item in result.reward_list:
                     mgr.update_inventory(item)
+        if self.item_list:
+            for item in self.item_list:
+                mgr.update_inventory(item)
         if self.user_gold:
             mgr.gold = self.user_gold
 
@@ -738,8 +811,9 @@ class GachaExecResponse(responses.GachaExecResponse):
             for item in self.reward_info_list:
                 mgr.update_inventory(item)
 
-        if self.bonus_reward_info:
-            for item in vars(self.bonus_reward_info).values():
+        for slot in GachaBonusResult.__fields__:
+            items = getattr(self.bonus_reward_info_list, slot, None) or [getattr(self.bonus_reward_info, slot, None)]
+            for item in items:
                 if item is not None:
                     mgr.update_inventory(item)
 
@@ -776,6 +850,12 @@ class SevenGachaExecMultipleResponse(responses.SevenGachaExecMultipleResponse):
             for item in self.reward_info_list:
                 mgr.update_inventory(item)
 
+
+@handles
+class MreGachaExecMultipleResponse(responses.MreGachaExecMultipleResponse):
+    async def update(self, mgr: datamgr, request):
+        for item in self.reward_info_list or []:
+            mgr.update_inventory(item)
 
 @handles
 class SevenGachaExecMultipleAutoResponse(responses.SevenGachaExecMultipleAutoResponse):
@@ -1152,15 +1232,15 @@ class UnitMultiPromotionResponse(responses.UnitMultiPromotionResponse):
         mgr.unit[self.unit_data.id] = self.unit_data
         if self.user_gold:
             mgr.gold = self.user_gold
+        if self.refund_items:
+            for item in self.refund_items:
+                mgr.update_inventory(item)
         if self.item_data:
             for item in self.item_data:
                 mgr.update_inventory(item)
         if self.equip_list:
             for equip in self.equip_list:
                 mgr.update_inventory(equip)
-        if self.refund_items:
-            for item in self.refund_items:
-                mgr.update_inventory(item)
 
 @handles
 class ShopWithdrawGoldFromBankResponse(responses.ShopWithdrawGoldFromBankResponse):
@@ -1387,6 +1467,12 @@ class GachaExchangePointResponse(responses.GachaExchangePointResponse):
             for item in self.reward_info_list:
                 mgr.update_inventory(item)
 
+        for slot in GachaBonusResult.__fields__:
+            items = getattr(self.bonus_reward_info_list, slot, None) or [getattr(self.bonus_reward_info, slot, None)]
+            for item in items:
+                if item is not None:
+                    mgr.update_inventory(item)
+
 @handles
 class UnitEquipExResponse(responses.UnitEquipExResponse):
     async def update(self, mgr: datamgr, request):
@@ -1606,50 +1692,3 @@ class UnitRoleGachaExecResponse(responses.UnitRoleGachaExecResponse):
 #         original_dict['action_type'] = {"value__": self.action_type.value}
 #     return original_dict
 # TravelStartRequest.dict = custom_dict
-
-HatsuneTopResponse.__annotations__['event_status'] = HatsuneEventStatus
-HatsuneTopResponse.__fields__['event_status'].type_ = Optional[HatsuneEventStatus]
-HatsuneTopResponse.__fields__['event_status'].outer_type_ = Optional[HatsuneEventStatus]
-HatsuneTopResponse.__fields__['event_status'].annotation = HatsuneEventStatus
-HatsuneTopResponse.__fields__['event_status'].shape = 1 # singleton
-
-DungeonUnit.__annotations__['skill_limit_counter'] = int
-DungeonUnit.__fields__['skill_limit_counter'].type_ = Optional[int]
-DungeonUnit.__fields__['skill_limit_counter'].outer_type_ = Optional[int]
-DungeonUnit.__fields__['skill_limit_counter'].validators = [make_generic_validator(int_validator)] # singleton
-DungeonUnit.__fields__['skill_limit_counter'].annotation = int
-DungeonUnit.__fields__['skill_limit_counter'].sub_fields = None 
-DungeonUnit.__fields__['skill_limit_counter'].shape = 1 # singleton
-
-CaravanCoinShopData.__annotations__['season_id'] = Optional[int]
-field = ModelField.infer(
-    name='season_id',
-    value=None,
-    annotation=int,
-    class_validators=None,
-    config=CaravanCoinShopData.__config__,
-)
-CaravanCoinShopData.__fields__['season_id'] = field
-setattr(CaravanCoinShopData, 'season_id', None)
-
-ExtraEquipSlot.__annotations__['slot'] = Optional[int]
-field = ModelField.infer(
-    name='slot',
-    value=None,
-    annotation=int,
-    class_validators=None,
-    config=ExtraEquipSlot.__config__,
-)
-ExtraEquipSlot.__fields__['slot'] = field
-setattr(ExtraEquipSlot, 'slot', None)
-
-ProfileQuestInfo.__annotations__['talent_quest'] = Optional[List[TalentQuestData]]
-field = ModelField.infer(
-    name='talent_quest',
-    value=None,
-    annotation=List[TalentQuestData],
-    class_validators=None,
-    config=ProfileQuestInfo.__config__,
-)
-ProfileQuestInfo.__fields__['talent_quest'] = field
-setattr(ProfileQuestInfo, 'talent_quest', None)

@@ -5,7 +5,8 @@ from ..db.models import UnitStatusCoefficient
 from .enums import eInventoryType, eParamType
 from typing import List, Optional, Tuple, Counter as CounterType, Union
 from collections import Counter
-from pydantic import BaseModel, Field
+from pydantic import Field
+from .modelbase import BaseModel
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal, ROUND_HALF_UP
 
@@ -186,17 +187,24 @@ class GachaReward():
         if resp: self.load_reward(resp)
 
     def load_reward(self, resp):
-        self.new_unit += [item for item in resp.reward_info_list if item.type == eInventoryType.Unit]
-        self.reward_list += [item for item in resp.reward_info_list if item.type != eInventoryType.Unit]
+        from .common import GachaBonusResult
+        reward_info_list = resp.reward_info_list or []
+        self.new_unit += [item for item in reward_info_list if item.type == eInventoryType.Unit]
+        self.reward_list += [item for item in reward_info_list if item.type != eInventoryType.Unit]
 
-        self.unit_rarity += Counter(item.unit_data.unit_rarity for item in resp.reward_info_list if item.type == eInventoryType.Unit)
-        self.unit_rarity += Counter(item.exchange_data.rarity for item in resp.reward_info_list if item.type != eInventoryType.Unit)
+        self.unit_rarity += Counter(item.unit_data.unit_rarity for item in reward_info_list if item.type == eInventoryType.Unit)
+        self.unit_rarity += Counter(item.exchange_data.rarity for item in reward_info_list if item.type != eInventoryType.Unit)
 
         if resp.prize_reward_info:
             self.prize_rarity += Counter(prize.rarity for prize in vars(resp.prize_reward_info).values() if prize is not None)
             self.reward_list += [item for prize in vars(resp.prize_reward_info).values() if prize is not None for item in prize.rewards]
-        if resp.bonus_reward_info:
-            self.reward_list += [item for item in vars(resp.bonus_reward_info).values() if item is not None]
+        for slot in GachaBonusResult.__fields__:
+            items = getattr(resp.bonus_reward_info_list, slot, None) or [getattr(resp.bonus_reward_info, slot, None)]
+            for item in items:
+                if item is not None:
+                    if item.received is not None:
+                        item = item.copy(update={'count': item.received})
+                    self.reward_list.append(item)
 
     def __iadd__(self, oth: GachaReward):
         self.reward_list.extend(oth.reward_list)
@@ -256,7 +264,7 @@ class ArenaQueryData(BaseModel):
 class ArenaQueryResponse(BaseModel):
     code: int 
     message: str
-    data: Optional[ArenaQueryData]
+    data: Optional[ArenaQueryData] = None
     version: str
 
 class eRedeemUnitUnlockCondition(IntEnum):

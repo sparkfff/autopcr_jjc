@@ -977,7 +977,7 @@ class HatsuneSpecialBattleStartResponse(ResponseBase):
     hit_treasure_nums: List[int] = None
     hit_treasure_list: List[EventHitTreasureInfo] = None
 class HatsuneTopResponse(ResponseBase):
-    event_status: List[HatsuneEventStatus] = None
+    event_status: HatsuneEventStatus = None
     additional_stories: List[HatsuneEventStoryState] = None
     boss_ticket_info: InventoryInfo = None
     event_decks: List[DeckData] = None
@@ -3707,6 +3707,7 @@ class MreBattleSkipResponse(ResponseBase):
     after_target_boss_info: MreBossInfo = None
     clear_reward_list: List[InventoryInfo] = None
     challenge_reward_list: List[InventoryInfo] = None
+    item_list: List[InventoryInfo] = None
     user_jewel: UserJewel = None
     user_gold: UserGold = None
     add_present_count: int = None
